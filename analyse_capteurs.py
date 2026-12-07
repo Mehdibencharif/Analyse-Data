@@ -1,9 +1,7 @@
 import streamlit as st
 import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
+import altair as alt
 from io import BytesIO
-from datetime import timedelta
 import re
 import hashlib
 import unicodedata
@@ -106,71 +104,42 @@ def calculer_stats_descriptives(df: pd.DataFrame) -> pd.DataFrame:
 
 
 
-# ----------------------------- Streamlit : page & paramètres -----------------------------
+
+
+# ----------------------------- Calculs (sans affichage) -----------------------------
 
 
 
-st.set_page_config(page_title="Analyse de données capteurs", layout="wide")
-st.title("📊 Analyse de données ")
+FREQUENCES = {
+    "1 min": "1min",
+    "2 min": "2min",
+    "5 min": "5min",
+    "10 min": "10min",
+    "15 min": "15min",
+    "1 h": "1h",
+}
 
+STATUT_LIBELLE = {
+    "🟢": "Exploitable (≥ 80 %)",
+    "🟠": "Incomplet (< 80 %)",
+    "🔴": "Vide (0 %)",
+}
 
-
-st.sidebar.header("Paramètres d'analyse")
-frequence = st.sidebar.selectbox(
-    "Choisissez la fréquence d'analyse :",
-    ["1min", "2min", "5min", "10min", "15min", "1H"]
-)
-rule_map = {
-    "2min": "2min",
-    "1min": "1min",
-    "5min": "5min",
-    "10min": "10min",
-    "15min": "15min",
-    "1H": "1h"
+# Couleurs sémantiques de la charte Clauger (réservées aux statuts)
+COULEUR_STATUT = {
+    "🟢": "#2e7d57",
+    "🟠": "#b07d1c",
+    "🔴": "#c0453d",
 }
 
 
-
-st.sidebar.subheader("Téléversement des fichiers")
-main_file = st.sidebar.file_uploader(
-    "📂 Fichier principal (obligatoire)",
-    type=[".xlsx", ".xls", ".xlsm"],
-    key="main"
-)
-compare_file = st.sidebar.file_uploader(
-    "📂 Fichier de comparaison (facultatif)",
-    type=[".xlsx", ".xls", ".xlsm"],
-    key="compare"
-)
-
+def statut_depuis_pct(pct: float) -> str:
+    return "🟢" if pct >= 80 else ("🟠" if pct > 0 else "🔴")
 
 
 def file_sha1(uploaded):
     data = uploaded.getvalue() if uploaded is not None else b""
     return hashlib.sha1(data).hexdigest()[:10]
-
-
-
-if main_file:
-    st.sidebar.caption(f"Hash fichier principal : `{file_sha1(main_file)}`")
-if compare_file:
-    st.sidebar.caption(f"Hash fichier comparaison : `{file_sha1(compare_file)}`")
-
-
-
-if "last_main_sha1" not in st.session_state:
-    st.session_state.last_main_sha1 = None
-curr_sha1 = file_sha1(main_file) if main_file else None
-if curr_sha1 and curr_sha1 != st.session_state.last_main_sha1:
-    for k in list(st.session_state.keys()):
-        if str(k).startswith("Fichier principal_sheet_"):
-            del st.session_state[k]
-    st.session_state.last_main_sha1 = curr_sha1
-
-
-
-# ----------------------------- Chargement fichier -----------------------------
-
 
 
 @st.cache_data(show_spinner=False)
@@ -183,18 +152,8 @@ def lire_feuille(raw: bytes, feuille: str) -> pd.DataFrame:
     return pd.read_excel(BytesIO(raw), sheet_name=feuille)
 
 
-def charger_fichier(fichier, nom_fichier):
-    raw = fichier.getvalue()
-    feuilles = lister_feuilles(raw)
-    sheet_key = f"{nom_fichier}_sheet_{hashlib.sha1(raw).hexdigest()[:8]}"
-
-    feuille = feuilles[0] if len(feuilles) == 1 else st.selectbox(
-        f"📄 Feuille à utiliser pour {nom_fichier}",
-        feuilles,
-        key=sheet_key
-    )
-    # copie : on ne modifie jamais l'objet mis en cache
-    df = lire_feuille(raw, feuille).copy()
+def preparer_donnees(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()  # on ne modifie jamais l'objet mis en cache
     df.columns = [str(c).strip() for c in df.columns]
     df = df.rename(columns={df.columns[0]: "timestamp"})
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
@@ -202,42 +161,12 @@ def charger_fichier(fichier, nom_fichier):
     return df
 
 
-
-if not main_file:
-    st.warning("⚠️ Veuillez téléverser un fichier principal pour démarrer l'analyse.")
-    st.stop()
-
-
-
-st.sidebar.subheader("Filtre temporel (optionnel)")
-date_deb = st.sidebar.date_input("Début", value=None)
-date_fin = st.sidebar.date_input("Fin", value=None)
-
-
-
-def filtrer_periode(df):
+def filtrer_periode(df, date_deb, date_fin):
     if date_deb:
         df = df[df["timestamp"] >= pd.Timestamp(date_deb)]
     if date_fin:
         df = df[df["timestamp"] <= pd.Timestamp(date_fin) + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)]
     return df
-
-
-
-df_main = charger_fichier(main_file, "Fichier principal")
-df_main = coerce_temperature_columns(df_main)
-df_main = coerce_numeric_general(df_main)
-df_main = filtrer_periode(df_main)
-
-
-
-if not df_main.empty:
-    st.sidebar.caption(f"Période détectée : {df_main['timestamp'].min()} → {df_main['timestamp'].max()}")
-
-
-
-# ----------------------------- Nettoyage noms (comparaison) -----------------------------
-
 
 
 def nettoyer_nom_capteur(nom: str) -> str:
@@ -246,164 +175,49 @@ def nettoyer_nom_capteur(nom: str) -> str:
     return s.strip()
 
 
-
-df_main_cleaned = df_main.copy()
-df_main_cleaned.columns = [
-    "timestamp" if c == "timestamp" else nettoyer_nom_capteur(c)
-    for c in df_main_cleaned.columns
-]
+def colonnes_capteurs(df: pd.DataFrame) -> list:
+    return [c for c in df.columns if str(c).lower() not in ("timestamp", "notes")]
 
 
-
-# ----------------------------- Fichier de référence (facultatif) -----------------------------
-
-
-
-df_compare = None
-capteurs_reference = None
-capteurs_reference_cleaned = None
-df_non_valides = None
-df_manquants = None
-
-
-
-if compare_file:
-    try:
-        raw_cmp = compare_file.getvalue()
-        df_compare = lire_feuille(raw_cmp, lister_feuilles(raw_cmp)[0]).copy()
-        if "Description" not in df_compare.columns:
-            st.error("❌ Le fichier de comparaison doit contenir une colonne 'Description'.")
-            st.stop()
-
-        df_compare["Description"] = df_compare["Description"].astype(str).str.strip()
-        capteurs_reference = set(df_compare["Description"])
-        capteurs_reference_cleaned = {nettoyer_nom_capteur(c) for c in capteurs_reference}
-
-        st.success("✅ Fichier de comparaison chargé avec succès.")
-    except Exception as e:
-        st.error(f"❌ Erreur lors de la lecture du fichier de comparaison : {e}")
-        st.stop()
-else:
-    st.info("ℹ️ Aucun fichier de comparaison n'a été téléversé (facultatif).")
-
-
-
-# ----------------------------- Analyse simple -----------------------------
-
-
-
-def analyse_simplifiee(df):
-    st.subheader("Présentes vs Manquantes – Méthode simple")
+def analyse_simplifiee(df: pd.DataFrame) -> pd.DataFrame:
+    """Complétude 'méthode simple' : lignes brutes renseignées par capteur."""
     total = len(df)
     resume = []
-
-    for col in df.columns:
-        if col.lower() in ['timestamp', 'notes']:
-            continue
-
+    for col in colonnes_capteurs(df):
         s = series_with_true_nans(df[col])
-        presente = s.notna().sum()
-        manquantes = total - presente
-        pct_presente = 100 * presente / total if total > 0 else 0
-        pct_manquantes = 100 - pct_presente
-        statut = "🟢" if pct_presente >= 80 else ("🟠" if pct_presente > 0 else "🔴")
-
+        presente = int(s.notna().sum())
+        pct = 100 * presente / total if total > 0 else 0
         resume.append({
             "Capteur": str(col).strip(),
-            "Présentes": int(presente),
-            "% Présentes": round(pct_presente, 2),
-            "Manquantes": int(manquantes),
-            "% Manquantes": round(pct_manquantes, 2),
-            "Statut": statut
+            "Présentes": presente,
+            "% Présentes": round(pct, 2),
+            "Manquantes": int(total - presente),
+            "% Manquantes": round(100 - pct, 2),
+            "Statut": statut_depuis_pct(pct),
         })
-
     df_resume = pd.DataFrame(resume)
-    df_resume["Nom_nettoye"] = df_resume["Capteur"].astype(str).apply(nettoyer_nom_capteur)
-
-    st.dataframe(df_resume, use_container_width=True)
-    return df_resume
-
-
-
-df_simple = analyse_simplifiee(df_main)
-
-
-
-df_simple["Capteur"] = df_simple["Capteur"].astype(str).str.strip()
-df_simple["Doublon"] = df_simple["Capteur"].duplicated(keep=False) \
-    .map({True: "🔁 Oui", False: "✅ Non"})
-# Pas de dédoublonnage sur Nom_nettoye : il fusionnait des capteurs différents
-# (ex. [Minute] / [Heure] / [Jour] du même compresseur), comme pour les stats.
-df_simple = (df_simple
-    .sort_values("% Présentes", ascending=False)
-    .reset_index(drop=True))
-
-
-
-if capteurs_reference_cleaned and len(capteurs_reference_cleaned) > 0:
-    df_simple["Dans la référence"] = df_simple["Nom_nettoye"].isin(capteurs_reference_cleaned) \
-        .map({True: "✅ Oui", False: "❌ Non"})
-    df_simple = df_simple.sort_values(by="Dans la référence", ascending=False).reset_index(drop=True)
-
-    st.subheader("✅ Capteurs trouvés dans la référence")
-    df_valides = df_simple[df_simple["Dans la référence"] == "✅ Oui"]
-    if not df_valides.empty:
-        st.dataframe(df_valides[["Capteur", "Dans la référence", "Doublon"]], use_container_width=True)
-    else:
-        st.markdown("Aucun capteur valide trouvé.")
-
-    st.subheader("❌ Capteurs absents de la référence")
-    df_non_valides = df_simple[df_simple["Dans la référence"] == "❌ Non"]
-    if not df_non_valides.empty:
-        st.dataframe(df_non_valides[["Capteur", "Dans la référence", "Doublon"]], use_container_width=True)
-    else:
-        st.markdown("Tous les capteurs sont présents dans la référence.")
-
-    if not df_non_valides.empty:
-        st.subheader("Liste brute – Capteurs du fichier principal absents de la référence")
-        st.write(df_non_valides["Capteur"].tolist())
-
-    capteurs_trouves = set(df_simple["Nom_nettoye"])
-    manquants = sorted(capteurs_reference_cleaned - capteurs_trouves)
-    if manquants:
-        st.subheader("Capteurs attendus non trouvés dans les données analysées")
-        st.markdown("Voici les capteurs présents dans le fichier de référence mais absents du fichier principal :")
-        df_manquants = pd.DataFrame(manquants, columns=["Capteur (référence manquant dans les données)"])
-        st.dataframe(df_manquants, use_container_width=True)
-    else:
-        st.markdown("✅ Tous les capteurs attendus sont présents dans les données.")
-
-
-
-# ----------------------------- Nouvelle complétude (INDICATEUR) -----------------------------
-
+    if df_resume.empty:
+        return df_resume
+    df_resume["Nom_nettoye"] = df_resume["Capteur"].apply(nettoyer_nom_capteur)
+    df_resume["Doublon"] = df_resume["Capteur"].duplicated(keep=False) \
+        .map({True: "🔁 Oui", False: "✅ Non"})
+    # Pas de dédoublonnage sur Nom_nettoye : il fusionnait des capteurs différents
+    # (ex. [Minute] / [Heure] / [Jour] du même compresseur).
+    return df_resume.sort_values("% Présentes", ascending=False).reset_index(drop=True)
 
 
 def build_presence_indicator(df: pd.DataFrame) -> pd.DataFrame:
-    cols = [c for c in df.columns if str(c).lower() not in ("timestamp", "notes")]
     ind = pd.DataFrame(index=df.index)
-    for c in cols:
-        s = series_with_true_nans(df[c])
-        ind[c] = s.notna().astype("float")
+    for c in colonnes_capteurs(df):
+        ind[c] = series_with_true_nans(df[c]).notna().astype("float")
     return ind
 
 
-
-def analyser_completude_freq(df: pd.DataFrame, frequence_str: str, rule_map: dict) -> pd.DataFrame:
-    if "timestamp" not in df.columns:
-        st.error("❌ La colonne 'timestamp' est manquante.")
-        return pd.DataFrame()
-
-    df = df.copy()
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-
+def analyser_completude_freq(df: pd.DataFrame, freq: str) -> pd.DataFrame:
+    """Méthode officielle : un intervalle est 'présent' s'il contient au moins
+    une valeur. Les intervalles sans aucune ligne comptent comme manquants."""
     ind = build_presence_indicator(df)
     ind.index = df["timestamp"]
-
-    # Même méthode pour toutes les fréquences (1min inclus) : les intervalles
-    # sans aucune ligne dans le fichier sont comptés comme manquants.
-    freq = rule_map[frequence_str]
     ind_bin = ind.resample(freq).max()
     total_expected = float(len(ind_bin.index))
     total_present = ind_bin.fillna(0).sum(axis=0)
@@ -412,76 +226,20 @@ def analyser_completude_freq(df: pd.DataFrame, frequence_str: str, rule_map: dic
     for c in ind.columns:
         pres = float(total_present.get(c, 0.0))
         pct = 100.0 * pres / total_expected if total_expected > 0 else 0.0
-        statut = "🟢" if pct >= 80 else ("🟠" if pct > 0 else "🔴")
         rows.append({
             "Capteur": c,
             "Présentes": int(round(pres)),
             "% Présentes": round(pct, 2),
             "Manquantes": int(round(total_expected - pres)),
             "% Manquantes": round(100.0 - pct, 2),
-            "Statut": statut
+            "Statut": statut_depuis_pct(pct),
         })
-
-    return pd.DataFrame(rows)
-
-
-
-# ----------------------------- Analyse de complétude (fiable) -----------------------------
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out = out.drop_duplicates(subset=["Capteur"], keep="last").reset_index(drop=True)
+    return out
 
 
-
-st.subheader(f"📈 Analyse de complétude — méthode fréquence ({frequence})")
-st.caption(
-    "ℹ️ **Méthode officielle** : un intervalle est compté comme 'présent' "
-    "s'il contient au moins une valeur dans la fenêtre temporelle choisie. "
-    "Les valeurs ci-dessus (Présentes vs Manquantes – méthode simple) comptent "
-    "les lignes brutes sans tenir compte de la fréquence d'échantillonnage."
-)
-
-if len(df_main) > 1:
-    pas_fichier = df_main["timestamp"].diff().median()
-    if pd.notna(pas_fichier) and pd.Timedelta(rule_map[frequence]) < pas_fichier:
-        st.warning(
-            f"⚠️ La fréquence choisie ({frequence}) est plus fine que le pas du fichier "
-            f"(≈ {pas_fichier}). La complétude sera sous-estimée : choisissez une "
-            f"fréquence égale ou supérieure au pas du fichier."
-        )
-
-stats_main = analyser_completude_freq(df_main, frequence, rule_map)
-stats_main = stats_main.drop_duplicates(subset=["Capteur"], keep="last").reset_index(drop=True)
-
-st.dataframe(stats_main, use_container_width=True)
-
-
-
-# ----------------------------- Statistiques descriptives -----------------------------
-
-
-
-st.subheader("📐 Statistiques descriptives par capteur (Min / Max / Moyenne / Médiane / Écart-type)")
-
-df_stats = calculer_stats_descriptives(df_main)
-
-# -----------------------------------------------------------------------
-# CORRECTION : on ne dédoublonne PAS sur Nom_nettoye ici.
-# Les noms de colonnes dans df_main sont déjà distincts ; le nettoyage
-# (suppression des crochets/parenthèses) rendait identiques des capteurs
-# légitimement différents, ex. [Minute] vs [Heure] vs [Jour] du même
-# compresseur → les variantes [Heure] et [Jour] étaient silencieusement
-# éliminées. On trie simplement par N valeurs et on conserve tout.
-# -----------------------------------------------------------------------
-df_stats = (df_stats
-    .sort_values("N valeurs", ascending=False)
-    .reset_index(drop=True))
-
-# Fusionner avec les statuts de complétude pour contexte
-df_stats_merged = df_stats.merge(
-    stats_main[["Capteur", "Statut", "% Présentes"]],
-    on="Capteur",
-    how="left"
-)
-
-# Affichage avec mise en forme conditionnelle via styler
 def colorier_statut(val):
     if val == "🟢":
         return "background-color: #C6EFCE; color: #006100"
@@ -491,78 +249,304 @@ def colorier_statut(val):
         return "background-color: #FFC7CE; color: #9C0006"
     return ""
 
-try:
-    styled = df_stats_merged.style.map(colorier_statut, subset=["Statut"])
-except AttributeError:
-    styled = df_stats_merged.style.applymap(colorier_statut, subset=["Statut"])
-st.dataframe(styled, use_container_width=True)
 
-# Petit résumé rapide sous le tableau
-col1, col2, col3 = st.columns(3)
-numeric_cols = df_stats[df_stats["N valeurs"] > 0]
-if not numeric_cols.empty:
-    with col1:
-        capteur_max = numeric_cols.loc[numeric_cols["Max"].idxmax(), "Capteur"]
-        val_max = numeric_cols["Max"].max()
-        st.metric("Valeur max globale", f"{val_max:.4g}", help=f"Capteur : {capteur_max}")
-    with col2:
-        capteur_min = numeric_cols.loc[numeric_cols["Min"].idxmin(), "Capteur"]
-        val_min = numeric_cols["Min"].min()
-        st.metric("Valeur min globale", f"{val_min:.4g}", help=f"Capteur : {capteur_min}")
-    with col3:
-        st.metric("Capteurs avec données numériques", f"{len(numeric_cols)}")
+def styler_statut(df: pd.DataFrame, col: str = "Statut"):
+    try:
+        return df.style.map(colorier_statut, subset=[col])
+    except AttributeError:
+        return df.style.applymap(colorier_statut, subset=[col])
 
 
+def graphique_completude(stats: pd.DataFrame) -> alt.Chart:
+    data = stats.assign(État=stats["Statut"].map(STATUT_LIBELLE))
+    domaine = [STATUT_LIBELLE[k] for k in COULEUR_STATUT]
+    hauteur = max(220, 24 * len(data))
+    return (
+        alt.Chart(data)
+        .mark_bar(size=14, cornerRadiusEnd=4)
+        .encode(
+            x=alt.X("% Présentes:Q", title="% de données présentes",
+                    scale=alt.Scale(domain=[0, 100])),
+            y=alt.Y("Capteur:N", sort="x", title=None,
+                    axis=alt.Axis(labelLimit=360)),
+            color=alt.Color("État:N", title="Statut",
+                            scale=alt.Scale(domain=domaine, range=list(COULEUR_STATUT.values())),
+                            legend=alt.Legend(orient="top")),
+            tooltip=[
+                alt.Tooltip("Capteur:N"),
+                alt.Tooltip("% Présentes:Q", format=".1f", title="% présentes"),
+                alt.Tooltip("Présentes:Q", title="Intervalles présents"),
+                alt.Tooltip("Manquantes:Q", title="Intervalles manquants"),
+                alt.Tooltip("État:N", title="Statut"),
+            ],
+        )
+        .properties(height=hauteur)
+        .configure_axis(gridColor="#d8deea", domainColor="#d8deea", labelColor="#5b6275",
+                        titleColor="#5b6275")
+        .configure_view(strokeWidth=0)
+    )
 
-# ----------------------------- Légende + Résumé -----------------------------
+
+MOIS_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin",
+           "juil.", "août", "sept.", "oct.", "nov.", "déc."]
 
 
+def date_fr(ts) -> str:
+    return f"{ts.day:02d} {MOIS_FR[ts.month - 1]} {ts.year}"
+
+
+
+# ----------------------------- Interface : en-tête & barre latérale -----------------------------
+
+
+
+st.set_page_config(page_title="Analyse de données capteurs", page_icon="📊", layout="wide")
 
 st.markdown("""
-### 🧾 Légende des statuts :
-- 🟢 : Capteur exploitable (≥80 % de valeurs présentes)
-- 🟠 : Incomplet (entre 1 % et 79 %)
-- 🔴 : Données absentes (0 %)
-""")
+<style>
+h1 { font-weight: 800 !important; letter-spacing: -0.02em; }
+h2, h3 { font-weight: 700 !important; letter-spacing: -0.01em; }
+[data-testid="stMetric"] { background: #ffffff; }
+[data-testid="stMetricValue"] { font-weight: 800; letter-spacing: -0.02em; }
+</style>
+""", unsafe_allow_html=True)
 
-count_vert = stats_main["Statut"].value_counts().get("🟢", 0)
-count_orange = stats_main["Statut"].value_counts().get("🟠", 0)
-count_rouge = stats_main["Statut"].value_counts().get("🔴", 0)
+st.title("Analyse de données capteurs")
+st.caption("Complétude, statistiques et conformité des capteurs à partir d'un export Excel.")
 
-st.markdown(f"""
-**Résumé des capteurs :**
-- Capteurs exploitables (🟢) : `{count_vert}`
-- Capteurs incomplets (🟠) : `{count_orange}`
-- Capteurs vides (🔴) : `{count_rouge}`
-""")
+with st.sidebar:
+    st.header("1. Fichiers")
+    main_file = st.file_uploader(
+        "Fichier principal (obligatoire)",
+        type=[".xlsx", ".xls", ".xlsm"],
+        key="main",
+        help="1re colonne : date/heure. Colonnes suivantes : un capteur par colonne.",
+    )
+    compare_file = st.file_uploader(
+        "Liste de capteurs de référence (facultatif)",
+        type=[".xlsx", ".xls", ".xlsm"],
+        key="compare",
+        help="Doit contenir une colonne « Description » avec les noms des capteurs attendus.",
+    )
 
-st.caption(f"⏱️ Lignes analysées : {len(df_main)}")
-st.caption(
-    f"🧮 Colonnes (hors timestamp/notes) : "
-    f"{len([c for c in df_main.columns if str(c).lower() not in ('timestamp','notes')])}"
+    # Réinitialiser le choix de feuille quand le fichier principal change
+    if "last_main_sha1" not in st.session_state:
+        st.session_state.last_main_sha1 = None
+    curr_sha1 = file_sha1(main_file) if main_file else None
+    if curr_sha1 and curr_sha1 != st.session_state.last_main_sha1:
+        for k in list(st.session_state.keys()):
+            if str(k).startswith("Fichier principal_sheet_"):
+                del st.session_state[k]
+        st.session_state.last_main_sha1 = curr_sha1
+
+    feuille = None
+    if main_file:
+        raw_main = main_file.getvalue()
+        feuilles = lister_feuilles(raw_main)
+        feuille = feuilles[0] if len(feuilles) == 1 else st.selectbox(
+            "Feuille à analyser",
+            feuilles,
+            key=f"Fichier principal_sheet_{hashlib.sha1(raw_main).hexdigest()[:8]}",
+        )
+
+    st.header("2. Paramètres")
+    libelle_freq = st.selectbox(
+        "Fréquence d'analyse",
+        list(FREQUENCES.keys()),
+        help="Choisissez une fréquence égale ou supérieure au pas d'enregistrement du fichier.",
+    )
+    frequence = FREQUENCES[libelle_freq]
+    c_deb, c_fin = st.columns(2)
+    date_deb = c_deb.date_input("Début", value=None, format="DD/MM/YYYY")
+    date_fin = c_fin.date_input("Fin", value=None, format="DD/MM/YYYY")
+
+    if main_file or compare_file:
+        with st.expander("Détails techniques"):
+            if main_file:
+                st.caption(f"Empreinte fichier principal : `{file_sha1(main_file)}`")
+            if compare_file:
+                st.caption(f"Empreinte fichier de référence : `{file_sha1(compare_file)}`")
+
+
+if not main_file:
+    with st.container(border=True):
+        st.subheader("Pour commencer")
+        st.markdown(
+            "1. Téléversez votre **fichier principal** dans le panneau de gauche "
+            "(1re colonne = date/heure, puis une colonne par capteur).\n"
+            "2. Ajoutez si besoin une **liste de capteurs de référence** "
+            "(colonne « Description ») pour vérifier qu'aucun capteur ne manque.\n"
+            "3. Choisissez la **fréquence d'analyse** et, si vous le souhaitez, une période.\n"
+            "4. Consultez les résultats puis **téléchargez le rapport Excel**."
+        )
+    st.stop()
+
+
+
+# ----------------------------- Chargement & calculs -----------------------------
+
+
+
+df_main = preparer_donnees(lire_feuille(raw_main, feuille))
+df_main = coerce_temperature_columns(df_main)
+df_main = coerce_numeric_general(df_main)
+df_main = filtrer_periode(df_main, date_deb, date_fin)
+
+if df_main.empty:
+    st.error("❌ Aucune donnée horodatée sur la période choisie. Vérifiez le fichier ou le filtre de dates.")
+    st.stop()
+
+df_simple = analyse_simplifiee(df_main)
+stats_main = analyser_completude_freq(df_main, frequence)
+
+df_stats = calculer_stats_descriptives(df_main) \
+    .sort_values("N valeurs", ascending=False).reset_index(drop=True)
+df_stats_merged = df_stats.merge(
+    stats_main[["Capteur", "Statut", "% Présentes"]], on="Capteur", how="left"
 )
 
+# Référence (facultative)
+capteurs_reference_cleaned = None
+df_valides = df_non_valides = df_manquants = None
+erreur_reference = None
+if compare_file:
+    try:
+        raw_cmp = compare_file.getvalue()
+        df_compare = lire_feuille(raw_cmp, lister_feuilles(raw_cmp)[0]).copy()
+        if "Description" not in df_compare.columns:
+            erreur_reference = "Le fichier de référence doit contenir une colonne « Description »."
+        else:
+            refs = set(df_compare["Description"].dropna().astype(str).str.strip())
+            capteurs_reference_cleaned = {nettoyer_nom_capteur(c) for c in refs}
+    except Exception as e:
+        erreur_reference = f"Erreur lors de la lecture du fichier de référence : {e}"
+
+if capteurs_reference_cleaned:
+    df_simple["Dans la référence"] = df_simple["Nom_nettoye"].isin(capteurs_reference_cleaned) \
+        .map({True: "✅ Oui", False: "❌ Non"})
+    df_valides = df_simple[df_simple["Dans la référence"] == "✅ Oui"]
+    df_non_valides = df_simple[df_simple["Dans la référence"] == "❌ Non"]
+    manquants = sorted(capteurs_reference_cleaned - set(df_simple["Nom_nettoye"]))
+    df_manquants = pd.DataFrame(manquants, columns=["Capteur (référence manquant dans les données)"])
+
+periode_str = f"{date_fr(df_main['timestamp'].min())} – {date_fr(df_main['timestamp'].max())}"
 
 
-# ----------------------------- Graphique complétude -----------------------------
 
-df_plot = stats_main.sort_values(by="% Présentes", ascending=True)
-fig, ax = plt.subplots(figsize=(10, max(6, len(df_plot) * 0.25)))
-sns.barplot(
-    data=df_plot,
-    y="Capteur",
-    x="% Présentes",
-    hue="Statut",
-    dodge=False,
-    palette={"🟢": "green", "🟠": "orange", "🔴": "red"},
-    ax=ax
-)
-plt.title("Complétude des capteurs", fontsize=14)
-plt.xlabel("% Données présentes")
-plt.ylabel("Capteur")
-plt.xlim(0, 100)
-plt.tight_layout()
-st.pyplot(fig)
+# ----------------------------- Indicateurs clés -----------------------------
+
+
+
+n_capteurs = len(stats_main)
+comptes = stats_main["Statut"].value_counts() if n_capteurs else pd.Series(dtype=int)
+n_vert, n_orange, n_rouge = (int(comptes.get(k, 0)) for k in ("🟢", "🟠", "🔴"))
+
+
+def part(n):
+    return f"{100 * n / n_capteurs:.0f} % des capteurs" if n_capteurs else None
+
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Capteurs analysés", n_capteurs, border=True,
+          help=f"{len(df_main):,} lignes · {periode_str}".replace(",", " "))
+k2.metric("🟢 Exploitables", n_vert, part(n_vert), delta_color="off", border=True)
+k3.metric("🟠 Incomplets", n_orange, part(n_orange), delta_color="off", border=True)
+k4.metric("🔴 Vides", n_rouge, part(n_rouge), delta_color="off", border=True)
+
+st.caption(f"Période : **{periode_str}** · Fréquence : **{libelle_freq}** · "
+           f"{len(df_main):,} lignes analysées".replace(",", " "))
+
+if len(df_main) > 1:
+    pas_fichier = df_main["timestamp"].diff().median()
+    if pd.notna(pas_fichier) and pd.Timedelta(frequence) < pas_fichier:
+        st.warning(
+            f"⚠️ La fréquence choisie ({libelle_freq}) est plus fine que le pas du fichier "
+            f"(≈ {pas_fichier}). La complétude sera sous-estimée : choisissez une "
+            f"fréquence égale ou supérieure au pas du fichier."
+        )
+
+if erreur_reference:
+    st.error(f"❌ {erreur_reference}")
+
+
+
+# ----------------------------- Onglets -----------------------------
+
+
+
+onglet_compl, onglet_stats, onglet_ref = st.tabs(["Complétude", "Statistiques", "Référence"])
+
+with onglet_compl:
+    st.subheader("Complétude par capteur")
+    st.caption(
+        f"Un intervalle de {libelle_freq} est compté comme présent s'il contient au moins une "
+        "valeur. Les intervalles sans aucune ligne dans le fichier sont comptés comme manquants."
+    )
+
+    filtre = st.pills(
+        "Afficher",
+        options=list(STATUT_LIBELLE.keys()),
+        format_func=lambda k: STATUT_LIBELLE[k],
+        selection_mode="multi",
+        default=list(STATUT_LIBELLE.keys()),
+    )
+    stats_vue = stats_main[stats_main["Statut"].isin(filtre or [])]
+
+    if stats_vue.empty:
+        st.info("Aucun capteur ne correspond aux statuts sélectionnés.")
+    else:
+        st.altair_chart(graphique_completude(stats_vue), width="stretch")
+        st.dataframe(styler_statut(stats_vue), width="stretch", hide_index=True)
+
+    with st.expander("Comparer avec la méthode simple (lignes brutes)"):
+        st.caption("Compte les lignes renseignées, sans tenir compte de la fréquence ni des intervalles absents du fichier.")
+        cols_simple = ["Capteur", "Présentes", "% Présentes", "Manquantes", "% Manquantes", "Statut"]
+        st.dataframe(styler_statut(df_simple[cols_simple]), width="stretch", hide_index=True)
+
+with onglet_stats:
+    st.subheader("Statistiques descriptives par capteur")
+    numeric_cols = df_stats[df_stats["N valeurs"] > 0]
+    if not numeric_cols.empty:
+        m1, m2, m3 = st.columns(3)
+        capteur_max = numeric_cols.loc[numeric_cols["Max"].idxmax(), "Capteur"]
+        capteur_min = numeric_cols.loc[numeric_cols["Min"].idxmin(), "Capteur"]
+        m1.metric("Valeur max globale", f"{numeric_cols['Max'].max():.4g}",
+                  help=f"Capteur : {capteur_max}", border=True)
+        m2.metric("Valeur min globale", f"{numeric_cols['Min'].min():.4g}",
+                  help=f"Capteur : {capteur_min}", border=True)
+        m3.metric("Capteurs avec données numériques", len(numeric_cols), border=True)
+    st.dataframe(styler_statut(df_stats_merged), width="stretch", hide_index=True)
+
+with onglet_ref:
+    st.subheader("Comparaison avec la liste de référence")
+    if not capteurs_reference_cleaned:
+        st.info("Ajoutez une liste de capteurs de référence dans le panneau de gauche "
+                "(colonne « Description ») pour vérifier les capteurs attendus.")
+    else:
+        r1, r2, r3 = st.columns(3)
+        r1.metric("✅ Reconnus", len(df_valides), border=True)
+        r2.metric("❌ Absents de la référence", len(df_non_valides), border=True)
+        r3.metric("⚠️ Attendus non trouvés", len(df_manquants), border=True)
+
+        st.markdown("##### Capteurs attendus non trouvés dans les données")
+        if df_manquants.empty:
+            st.success("✅ Tous les capteurs attendus sont présents dans les données.")
+        else:
+            st.dataframe(df_manquants, width="stretch", hide_index=True)
+
+        st.markdown("##### Capteurs absents de la référence")
+        if df_non_valides.empty:
+            st.success("✅ Tous les capteurs sont présents dans la référence.")
+        else:
+            st.dataframe(df_non_valides[["Capteur", "Dans la référence", "Doublon"]],
+                         width="stretch", hide_index=True)
+
+        st.markdown("##### Capteurs reconnus")
+        if df_valides.empty:
+            st.markdown("Aucun capteur reconnu.")
+        else:
+            st.dataframe(df_valides[["Capteur", "Dans la référence", "Doublon"]],
+                         width="stretch", hide_index=True)
 
 
 
@@ -772,21 +756,7 @@ def generer_rapport_excel(df_simple, stats_main, df_stats_merged,
     return buf.getvalue()
 
 
-# --- Génération et bouton téléchargement ---
-
-MOIS_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin",
-           "juil.", "août", "sept.", "oct.", "nov.", "déc."]
-
-
-def date_fr(ts) -> str:
-    return f"{ts.day:02d} {MOIS_FR[ts.month - 1]} {ts.year}"
-
-
-st.subheader("📤 Export des résultats (Excel)")
-
-periode_str = ""
-if not df_main.empty:
-    periode_str = f"{date_fr(df_main['timestamp'].min())} – {date_fr(df_main['timestamp'].max())}"
+# --- Génération et bouton de téléchargement (barre latérale) ---
 
 rapport_bytes = generer_rapport_excel(
     df_simple=df_simple,
@@ -795,12 +765,16 @@ rapport_bytes = generer_rapport_excel(
     df_non_valides=df_non_valides,
     df_manquants=df_manquants,
     periode=periode_str,
-    frequence=frequence
+    frequence=libelle_freq
 )
 
-st.download_button(
-    label="📥 Télécharger le rapport Excel",
-    data=rapport_bytes,
-    file_name="rapport_capteurs.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-)
+with st.sidebar:
+    st.header("3. Export")
+    st.download_button(
+        label="📥 Télécharger le rapport Excel",
+        data=rapport_bytes,
+        file_name="rapport_capteurs.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        width="stretch",
+    )

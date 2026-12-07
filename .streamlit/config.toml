@@ -1,0 +1,17 @@
+# Thème aux couleurs de la charte Clauger
+[theme]
+base = "light"
+primaryColor = "#d33f49"            # accent rouge : actions, élément actif
+backgroundColor = "#f2f4f7"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#111629"
+borderColor = "#d8deea"
+showWidgetBorder = true
+baseRadius = "8px"                  # DA angulaire
+font = "sans-serif"
+
+[theme.sidebar]
+backgroundColor = "#1c366c"         # navy de structure
+secondaryBackgroundColor = "#111629"
+textColor = "#f2f4f7"
+borderColor = "#2f4a80"
