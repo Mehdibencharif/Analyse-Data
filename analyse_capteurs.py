@@ -36,14 +36,19 @@ PLACEHOLDER_NULLS = {"", " ", "-", "—", "–", "NA", "N/A", "na", "n/a", "null
 
 def series_with_true_nans(s: pd.Series) -> pd.Series:
     if s.dtype == object:
+        # On repère les vraies cases vides AVANT astype(str), sinon NaN devient
+        # le texte "nan" et la case est comptée à tort comme présente.
+        vraies_nan = s.isna()
         s = s.astype(str).str.strip()
+        s = s.mask(vraies_nan, pd.NA)
         s = s.replace(list(PLACEHOLDER_NULLS), pd.NA)
         s = s.replace(r"^\s+$", pd.NA, regex=True)
     return s
 
 
 
-TEMP_NAME_RE = re.compile(r"(?i)(temp|temperature|°\s*c|degc|degre|°c|\[°c\])")
+# "temp" mais PAS le mot français "temps" (ex. "Temps de fonctionnement")
+TEMP_NAME_RE = re.compile(r"(?i)(temp(?!s(?:[\W_]|$))|°\s*c|degc|degr[eé])")
 
 
 
@@ -168,17 +173,28 @@ if curr_sha1 and curr_sha1 != st.session_state.last_main_sha1:
 
 
 
-def charger_et_resampler(fichier, nom_fichier):
+@st.cache_data(show_spinner=False)
+def lister_feuilles(raw: bytes) -> list:
+    return pd.ExcelFile(BytesIO(raw)).sheet_names
+
+
+@st.cache_data(show_spinner="Lecture du fichier Excel…")
+def lire_feuille(raw: bytes, feuille: str) -> pd.DataFrame:
+    return pd.read_excel(BytesIO(raw), sheet_name=feuille)
+
+
+def charger_fichier(fichier, nom_fichier):
     raw = fichier.getvalue()
-    xls = pd.ExcelFile(BytesIO(raw))
+    feuilles = lister_feuilles(raw)
     sheet_key = f"{nom_fichier}_sheet_{hashlib.sha1(raw).hexdigest()[:8]}"
 
-    feuille = xls.sheet_names[0] if len(xls.sheet_names) == 1 else st.selectbox(
+    feuille = feuilles[0] if len(feuilles) == 1 else st.selectbox(
         f"📄 Feuille à utiliser pour {nom_fichier}",
-        xls.sheet_names,
+        feuilles,
         key=sheet_key
     )
-    df = pd.read_excel(xls, sheet_name=feuille)
+    # copie : on ne modifie jamais l'objet mis en cache
+    df = lire_feuille(raw, feuille).copy()
     df.columns = [str(c).strip() for c in df.columns]
     df = df.rename(columns={df.columns[0]: "timestamp"})
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
@@ -208,7 +224,7 @@ def filtrer_periode(df):
 
 
 
-df_main = charger_et_resampler(main_file, "Fichier principal")
+df_main = charger_fichier(main_file, "Fichier principal")
 df_main = coerce_temperature_columns(df_main)
 df_main = coerce_numeric_general(df_main)
 df_main = filtrer_periode(df_main)
@@ -246,12 +262,15 @@ df_main_cleaned.columns = [
 df_compare = None
 capteurs_reference = None
 capteurs_reference_cleaned = None
+df_non_valides = None
+df_manquants = None
 
 
 
 if compare_file:
     try:
-        df_compare = pd.read_excel(BytesIO(compare_file.getvalue()))
+        raw_cmp = compare_file.getvalue()
+        df_compare = lire_feuille(raw_cmp, lister_feuilles(raw_cmp)[0]).copy()
         if "Description" not in df_compare.columns:
             st.error("❌ Le fichier de comparaison doit contenir une colonne 'Description'.")
             st.stop()
@@ -313,10 +332,10 @@ df_simple = analyse_simplifiee(df_main)
 df_simple["Capteur"] = df_simple["Capteur"].astype(str).str.strip()
 df_simple["Doublon"] = df_simple["Capteur"].duplicated(keep=False) \
     .map({True: "🔁 Oui", False: "✅ Non"})
-# Trier par % Présentes DESC avant dédoublonnage → keep="first" garde la ligne la plus complète
+# Pas de dédoublonnage sur Nom_nettoye : il fusionnait des capteurs différents
+# (ex. [Minute] / [Heure] / [Jour] du même compresseur), comme pour les stats.
 df_simple = (df_simple
     .sort_values("% Présentes", ascending=False)
-    .drop_duplicates(subset=["Nom_nettoye"], keep="first")
     .reset_index(drop=True))
 
 
@@ -356,46 +375,6 @@ if capteurs_reference_cleaned and len(capteurs_reference_cleaned) > 0:
 
 
 
-# ----------------------------- Resample -----------------------------
-
-
-
-def resampler_df(df, frequence_str):
-    if "timestamp" not in df.columns:
-        st.warning("⚠️ Colonne 'timestamp' non trouvée dans le fichier.")
-        return df
-
-    st.info(f"⏱️ Fréquence sélectionnée : {frequence_str}")
-
-    if frequence_str == "1min":
-        st.info("✅ Pas de rééchantillonnage nécessaire (1min).")
-        return df.copy()
-
-    try:
-        df = df.copy()
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-        df = df.dropna(subset=["timestamp"])
-        freq = rule_map[frequence_str]
-        df["timestamp"] = df["timestamp"].dt.floor(freq)
-        df = df.set_index("timestamp")
-
-        agg_map = {}
-        for col in df.columns:
-            if col.lower() in ("notes",):
-                agg_map[col] = "first"
-            else:
-                agg_map[col] = "mean" if is_numeric_dtype(df[col]) else "first"
-
-        df_resampled = df.resample(rule_map[frequence_str]).agg(agg_map).reset_index()
-        st.success(f"✅ Données rééchantillonnées avec succès à {frequence_str}.")
-        return df_resampled
-
-    except Exception as e:
-        st.error(f"❌ Erreur lors du rééchantillonnage : {e}")
-        return df.reset_index()
-
-
-
 # ----------------------------- Nouvelle complétude (INDICATEUR) -----------------------------
 
 
@@ -422,14 +401,12 @@ def analyser_completude_freq(df: pd.DataFrame, frequence_str: str, rule_map: dic
     ind = build_presence_indicator(df)
     ind.index = df["timestamp"]
 
-    if frequence_str != "1min":
-        freq = rule_map[frequence_str]
-        ind_bin = ind.resample(freq).max()
-        total_expected = float(len(ind_bin.index))
-        total_present = ind_bin.fillna(0).sum(axis=0)
-    else:
-        total_expected = float(len(ind))
-        total_present = ind.sum(axis=0)
+    # Même méthode pour toutes les fréquences (1min inclus) : les intervalles
+    # sans aucune ligne dans le fichier sont comptés comme manquants.
+    freq = rule_map[frequence_str]
+    ind_bin = ind.resample(freq).max()
+    total_expected = float(len(ind_bin.index))
+    total_present = ind_bin.fillna(0).sum(axis=0)
 
     rows = []
     for c in ind.columns:
@@ -460,6 +437,15 @@ st.caption(
     "Les valeurs ci-dessus (Présentes vs Manquantes – méthode simple) comptent "
     "les lignes brutes sans tenir compte de la fréquence d'échantillonnage."
 )
+
+if len(df_main) > 1:
+    pas_fichier = df_main["timestamp"].diff().median()
+    if pd.notna(pas_fichier) and pd.Timedelta(rule_map[frequence]) < pas_fichier:
+        st.warning(
+            f"⚠️ La fréquence choisie ({frequence}) est plus fine que le pas du fichier "
+            f"(≈ {pas_fichier}). La complétude sera sous-estimée : choisissez une "
+            f"fréquence égale ou supérieure au pas du fichier."
+        )
 
 stats_main = analyser_completude_freq(df_main, frequence, rule_map)
 stats_main = stats_main.drop_duplicates(subset=["Capteur"], keep="last").reset_index(drop=True)
@@ -788,18 +774,26 @@ def generer_rapport_excel(df_simple, stats_main, df_stats_merged,
 
 # --- Génération et bouton téléchargement ---
 
+MOIS_FR = ["janv.", "févr.", "mars", "avr.", "mai", "juin",
+           "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+
+
+def date_fr(ts) -> str:
+    return f"{ts.day:02d} {MOIS_FR[ts.month - 1]} {ts.year}"
+
+
 st.subheader("📤 Export des résultats (Excel)")
 
 periode_str = ""
 if not df_main.empty:
-    periode_str = f"{df_main['timestamp'].min().strftime('%d %b %Y')} – {df_main['timestamp'].max().strftime('%d %b %Y')}"
+    periode_str = f"{date_fr(df_main['timestamp'].min())} – {date_fr(df_main['timestamp'].max())}"
 
 rapport_bytes = generer_rapport_excel(
     df_simple=df_simple,
     stats_main=stats_main,
     df_stats_merged=df_stats_merged,
-    df_non_valides=df_non_valides if 'df_non_valides' in locals() else None,
-    df_manquants=df_manquants if 'df_manquants' in locals() else None,
+    df_non_valides=df_non_valides,
+    df_manquants=df_manquants,
     periode=periode_str,
     frequence=frequence
 )
